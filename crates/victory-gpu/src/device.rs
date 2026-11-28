@@ -387,9 +387,20 @@ fn log_unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let first_address = description.as_ref().and_then(|w| w.first()).copied().unwrap_or(0);
+        let first = (first_address != 0).then(|| words(first_address as usize)).flatten();
+        // Slot 0x218's descriptor points at a title-owned object. Capture a
+        // bounded 512-byte window so its fields and nested pointer offsets
+        // can be identified without assuming a D3D12 descriptor layout.
+        #[cfg(windows)]
+        let first_bytes = if SLOT == 0x218 && first_address != 0 {
+            let mut bytes = [0u8; 512];
+            crate::host::read_into(first_address as *const u8, &mut bytes).then_some(bytes)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let first_bytes = None::<[u8; 512]>;
         let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
@@ -397,7 +408,9 @@ fn log_unknown_pipeline<const SLOT: usize>(
             %iid,
             extra = ?extra,
             description = format_args!("{description:x?}"),
+            first_address = format_args!("{first_address:#x}"),
             first_points_at = format_args!("{first:x?}"),
+            first_512_bytes = ?first_bytes.as_ref().map(|b| b.as_slice()),
             "an Xbox pipeline-state creation method is not implemented; the title goes without this pipeline"
         );
     }
