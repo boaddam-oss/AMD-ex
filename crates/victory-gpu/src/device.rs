@@ -346,21 +346,23 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
+/// The Xbox PSO entry points at 0x1c8 and 0x218.
+///
+/// The title's 0x1c8 callsite passes five arguments:
+/// (this, description, iid, out, auxiliary interface pointer). The fifth
+/// pointer is AddRef'd and carried through the title's task record; its
+/// exact interface and purpose are not yet known.
+///
+/// The 0x218 callsite passes four arguments:
+/// (this, description, iid, out). Both request ID3D12PipelineState. The
+/// descriptions' layouts are still unknown, so neither entry point can
+/// safely create a host pipeline yet. In particular, do not return S_OK
+/// with an uninitialized output: the title uses the returned object.
+fn log_unknown_pipeline<const SLOT: usize>(
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
+    extra: Option<*const c_void>,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -385,18 +387,55 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let first_address = description.as_ref().and_then(|w| w.first()).copied().unwrap_or(0);
+        let first = (first_address != 0).then(|| words(first_address as usize)).flatten();
+        // Slot 0x218's descriptor points at a title-owned object. Capture a
+        // bounded 512-byte window so its fields and nested pointer offsets
+        // can be identified without assuming a D3D12 descriptor layout.
+        #[cfg(windows)]
+        let first_bytes = if SLOT == 0x218 && first_address != 0 {
+            let mut bytes = [0u8; 512];
+            crate::host::read_into(first_address as *const u8, &mut bytes).then_some(bytes)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let first_bytes = None::<[u8; 512]>;
+        let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
+            %iid,
+            extra = ?extra,
             description = format_args!("{description:x?}"),
+            first_address = format_args!("{first_address:#x}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            first_512_bytes = ?first_bytes.as_ref().map(|b| b.as_slice()),
+            "an Xbox pipeline-state creation method is not implemented; the title goes without this pipeline"
         );
     }
     E_NOTIMPL
+}
+
+/// Xbox device slot 0x1c8: `(this, description, iid, out, auxiliary)`.
+extern "system" fn unknown_pipeline_1c8(
+    _: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+    extra: *const c_void,
+) -> HRESULT {
+    log_unknown_pipeline::<0x1c8>(desc, iid, out, Some(extra))
+}
+
+/// Xbox device slot 0x218: `(this, description, iid, out)`.
+extern "system" fn unknown_pipeline_218(
+    _: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    log_unknown_pipeline::<0x218>(desc, iid, out, None)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -449,10 +488,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = unknown_pipeline_1c8 as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = unknown_pipeline_218 as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
